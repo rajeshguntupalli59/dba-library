@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stale statistics in SQL Server: when the optimizer plans with old data — Rajesh Guntupalli</title>
+  <meta name="description" content="The query didn't change and the data barely did — but the plan went sideways. How stale statistics mislead SQL Server's optimizer, how to spot them, and how to keep them fresh." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Troubleshooting</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Stale statistics in SQL Server: when the optimizer plans with old data</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>November 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">The query did not change. The indexes did not change. The data barely changed. And yet a query that ran in 300 milliseconds on Monday is taking 40 seconds on Friday, with a plan that looks like it was drawn for a completely different table. I have chased this exact mystery more times than I can count, and the answer is almost always the same: the optimizer is planning with old statistics, and old statistics are a polite way of saying wrong answers about your data.</p>
+
+<p class="text-gray-300 leading-relaxed">Statistics are the optimizer's map of your data — how many rows match a value, how the values are distributed, how big the table is. When the map is current, the optimizer picks good plans. When the map is weeks out of date, it picks plans that were reasonable for the table as it used to be and disastrous for the table as it is now. Here is how I find stale statistics, fix them, and keep them fresh.</p>
+
+<p class="text-gray-300 leading-relaxed">---</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. What statistics actually are (and why the optimizer trusts them blindly)</h2>
+
+<p class="text-gray-300 leading-relaxed">Every time SQL Server builds an execution plan, it has to guess: how many rows will this filter return? Is a nested loop or a hash join cheaper for that many rows? How much memory should this sort reserve? It cannot know without reading the data — so it reads statistics instead. A statistics object holds a histogram of value distribution for a column (or set of columns), plus a density figure and a row count, sampled when the statistics were last updated.</p>
+
+<p class="text-gray-300 leading-relaxed">The key point is that the optimizer treats statistics as fact. It has no way to know the histogram is from before your big data load, or that the table has tripled in size since the last update. It plans against the numbers it has, and if those numbers say a filter returns 10 rows when it really returns 2 million, you get a nested loop join running 2 million iterations, a memory grant sized for a teacup, and a query that spills to tempdb until it finishes — or times out.</p>
+
+<p class="text-gray-300 leading-relaxed">Statistics get created automatically for indexed columns and for columns used in predicates (if <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">AUTO_CREATE_STATISTICS</code> is on, which it is by default). They get refreshed automatically too — but only when SQL Server decides they are stale enough, and that decision is based on a rule that breaks down badly on large tables, which is where this whole post lives.</p>
+
+<p class="text-gray-300 leading-relaxed">---</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. How to tell your statistics are stale</h2>
+
+<p class="text-gray-300 leading-relaxed">Do not guess. Statistics carry their own freshness data, and one query shows you the whole picture: when each statistics object was last updated, how many rows it sampled, and how many rows have changed since. Run this against the database you are investigating:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Freshness check: last update, rows sampled, rows changed since
+SELECT
+    SCHEMA_NAME(o.schema_id) AS schema_name,
+    o.name AS table_name,
+    s.name AS stats_name,
+    sp.last_updated,
+    sp.rows,
+    sp.rows_sampled,
+    sp.modification_counter,
+    CAST(100.0 * sp.rows_sampled / NULLIF(sp.rows, 0) AS DECIMAL(5,1)) AS sampled_pct
+FROM sys.stats s
+JOIN sys.objects o
+    ON o.object_id = s.object_id
+CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+WHERE o.is_ms_shipped = 0
+  AND sp.last_updated IS NOT NULL
+ORDER BY sp.modification_counter DESC;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Three columns tell the story. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">last_updated</code> is the obvious one — if your busiest table's statistics were last refreshed three weeks ago, you have found your problem. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">modification_counter</code> counts inserts, updates, and deletes since the last update, and <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">rows_sampled</code> versus <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">rows</code> tells you how much of the table the histogram actually looked at. A statistics object that sampled 2% of a table after a bulk load is a guess wearing a lab coat.</p>
+
+<p class="text-gray-300 leading-relaxed">The trap is the auto-update threshold. By default, SQL Server refreshes statistics only after roughly 20% of the rows have changed, plus 500 rows. On a 10,000-row table that is 2,500 changes — fine. On a 100-million-row table that is 20 million changes. A table can absorb 15 million new rows — an entire quarter of business — and the optimizer still plans from a histogram that has never seen them. Trace flag 2371 lowers that threshold dynamically for large tables, and on modern versions the threshold scales down automatically, but on older compatibility levels the old 20% rule still bites.</p>
+
+<p class="text-gray-300 leading-relaxed">---</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. The symptom in the plan: estimated rows vs. actual rows</h2>
+
+<p class="text-gray-300 leading-relaxed">You do not even need the freshness query to suspect stale statistics — the execution plan tells you, if you look at the right two numbers. In the actual execution plan, every operator shows estimated rows and actual rows. When those two numbers are close, the optimizer's map matches reality. When they are orders of magnitude apart, the map is wrong, and statistics are the first suspect.</p>
+
+<p class="text-gray-300 leading-relaxed">The pattern is unmistakable once you have seen it: an operator estimated at 1 row that actually processed 1.8 million, followed by a nested loop join that ran 1.8 million times, or a sort that was granted 5 MB of memory and spilled 3 GB to tempdb. The plan is not stupid — it is faithfully executing a plan that would have been perfect for the data as it was when the statistics were taken. The data moved on; the plan did not.</p>
+
+<p class="text-gray-300 leading-relaxed">Before you touch anything, confirm it with the cheapest test in performance tuning. Update the statistics on the tables involved and rerun the query:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: guessing at the plan, adding indexes, raising MAXDOP
+-- (fixes the symptom for a week, then the stats drift again)
+
+-- GOOD: refresh the map first, then judge the plan
+UPDATE STATISTICS dbo.Orders WITH FULLSCAN;
+UPDATE STATISTICS dbo.OrderLines WITH FULLSCAN;
+GO
+-- Rerun the slow query and compare estimated vs. actual rows.
+-- If the plan changes and the estimates line up, it was statistics.</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If the query suddenly runs fast with a sane plan, you have your diagnosis — and your fix. Do not add an index to compensate for a bad estimate. Indexes built to rescue a plan that was planned against wrong numbers tend to become dead weight the moment the statistics catch up.</p>
+
+<p class="text-gray-300 leading-relaxed">---</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. Fixing them properly: FULLSCAN, SAMPLE, and the options that matter</h2>
+
+<p class="text-gray-300 leading-relaxed">Not all statistics updates are equal. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">UPDATE STATISTICS</code> with no options re-samples using the default sampling rate, which on a large table can be a small percentage — better than nothing, but still a sketch. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">WITH FULLSCAN</code> reads every row and builds an exact histogram. It is the most accurate option and the most expensive, so use it where accuracy pays: the big fact tables your worst queries touch, after a bulk load, or when you are actively diagnosing a bad plan.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Exact histogram: best accuracy, highest cost — use after bulk loads
+-- and on the handful of tables your worst queries touch.
+UPDATE STATISTICS dbo.Orders WITH FULLSCAN;
+
+-- Balanced option for a large table in a nightly job: 30% sample
+UPDATE STATISTICS dbo.Orders WITH SAMPLE 30 PERCENT;
+
+-- Everything in the database, default sampling (quick pass, not a cure)
+EXEC sp_updatestats;
+
+-- Don't make queries wait while stats rebuild: let the old plan run
+-- and refresh statistics in the background instead.
+ALTER DATABASE [SalesDB] SET AUTO_UPDATE_STATISTICS_ASYNC ON;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Two settings deserve attention. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">AUTO_UPDATE_STATISTICS_ASYNC</code> changes the refresh from synchronous — the query that triggers the update waits while statistics rebuild — to asynchronous, where the query runs with the old statistics and the refresh happens in the background. On a busy OLTP system that one setting is the difference between a brief slowdown and a query that stalls for a minute while a huge statistics object rebuilds. And for partitioned tables, incremental statistics (<code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">WITH INCREMENTAL = ON</code>) let you refresh only the partitions that changed instead of re-scanning the whole table — a lifesaver when the table is a billion rows and only this month's partition moved.</p>
+
+<p class="text-gray-300 leading-relaxed">One more tool for skewed data: filtered statistics. If 95% of your orders are completed and your slow queries all filter on the 5% that are open, a histogram over the whole column barely describes the open orders at all. A filtered statistics object on just the open rows gives the optimizer a map of the data your queries actually touch:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Filtered statistics for a skewed subset your queries actually filter on
+CREATE STATISTICS stats_Orders_OpenStatus
+ON dbo.Orders (OrderDate)
+WHERE OrderStatus = 'Open';
+
+-- Keep it honest: refresh filtered statistics after bulk changes too
+UPDATE STATISTICS dbo.Orders (stats_Orders_OpenStatus) WITH FULLSCAN;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">---</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. Keeping statistics fresh without babysitting them</h2>
+
+<p class="text-gray-300 leading-relaxed">Fixing stale statistics once is a good afternoon. Never having to fix them again is the actual goal. The routine that works for me has three parts, and none of them is "rebuild everything every night," which is the statistics equivalent of rebuilding every index — expensive, and mostly wasted motion.</p>
+
+<p class="text-gray-300 leading-relaxed">First, let auto-update do its job, but verify it is actually doing it. Check the freshness query from section 2 monthly and look for tables whose modification counters are huge while <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">last_updated</code> is old — those are tables where the threshold is not being reached, usually the big ones. Second, schedule a targeted update for those tables: a nightly or weekly job that runs <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">UPDATE STATISTICS ... WITH FULLSCAN</code> or a generous sample on the top dozen tables by modification counter, right after the ETL or bulk load finishes — not at 2 AM on a timer that has nothing to do with when the data actually changed. Third, update statistics after any big data event as part of the event itself: a bulk load, a partition switch, an archive purge. The load job should end with a statistics update on the tables it touched, the same way it ends with an index rebuild. Data changes and statistics updates belong in the same runbook.</p>
+
+<p class="text-gray-300 leading-relaxed">The one thing I do not do is disable auto-update statistics to "take control" of the schedule. Teams that do this always end up with the same story: the manual job misses a table, or breaks silently for a month, and the first symptom is a 2 AM page about a query that "suddenly" got slow. Auto-update is your safety net; the scheduled job is your precision tool. Run both.</p>
+
+<p class="text-gray-300 leading-relaxed">---</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">Closing Thoughts</h2>
+
+<p class="text-gray-300 leading-relaxed">Stale statistics are the quietest performance problem in SQL Server. Nothing errors. Nothing fails. The server is healthy, the indexes are fine, the query is the same one that ran yesterday — but the optimizer is planning against a photograph of your data from three weeks ago, and photographs do not update themselves. When a query degrades for no visible reason, check estimated versus actual rows in the plan, then check when the statistics were last updated. Nine times out of ten, the fix is a single <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">UPDATE STATISTICS</code> and a maintenance job that makes sure it never drifts that far again.</p>
+
+<p class="text-gray-300 leading-relaxed">The optimizer is only as good as its information. Keep the information current, and the plans mostly take care of themselves.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: The DBA Handbook, Chapter 7 — Performance Optimization.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
