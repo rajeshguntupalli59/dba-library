@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Read Committed Snapshot in SQL Server: the one setting that ends most reader-writer blocking — Rajesh Guntupalli</title>
+  <meta name="description" content="Readers blocked by writers is the most common blocking pattern in SQL Server — and one database setting removes most of it. How RCSI works, how to enable it safely, and the tempdb costs nobody mentions." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Troubleshooting</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Read Committed Snapshot in SQL Server: the one setting that ends most reader-writer blocking</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>November 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">The pattern is always the same. A long-running update or a big import starts, and suddenly every report, every dashboard, every simple SELECT in the application is timing out. Nothing is deadlocked. Nothing is broken. The readers are simply waiting — politely, in a queue — for the writer to finish and release its locks. I have watched this exact scene play out on OLTP systems more times than I can count, and the fix is usually not a new index or a faster disk. It is one database setting most teams have never turned on.</p>
+
+<p class="text-gray-300 leading-relaxed">That setting is Read Committed Snapshot Isolation, or RCSI. It changes the rules so readers stop waiting on writers altogether. Here is how it works, how to turn it on without causing an incident, and the costs you need to watch once it is running.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. Why readers block writers in the first place</h2>
+
+<p class="text-gray-300 leading-relaxed">Under SQL Server's default READ COMMITTED isolation, a SELECT takes a shared lock on every row it reads and releases it as soon as it moves on. That sounds harmless until a writer arrives: an UPDATE takes an exclusive lock on the rows it touches and holds it until the transaction commits. While that exclusive lock is held, any reader that reaches the same row has to wait. That is the design — readers see only committed data, and locks are how the engine guarantees it.</p>
+
+<p class="text-gray-300 leading-relaxed">The problem is scale. One slow transaction updating ten thousand rows can stall hundreds of readers, and those readers stall the application, which opens more connections, which queue up behind the same locks. You can see it live with one query:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Who is waiting, on whom, and for what?
+SELECT
+    r.session_id,
+    r.blocking_session_id,
+    r.wait_type,
+    r.wait_time,
+    r.status,
+    s.program_name
+FROM sys.dm_exec_requests r
+JOIN sys.dm_exec_sessions s
+    ON s.session_id = r.session_id
+WHERE r.blocking_session_id &gt; 0;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">wait_type</code> is mostly <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">LCK_M_S</code> — shared-lock waits — and the blocker is a single long-running write, you are looking at the classic reader-writer pile-up. Killing the blocker buys you minutes. RCSI buys you the pattern itself.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. What RCSI actually changes</h2>
+
+<p class="text-gray-300 leading-relaxed">With RCSI enabled, SQL Server keeps old versions of rows in tempdb. When a reader arrives at a row that is currently being updated, it does not wait for the writer's lock. Instead it reads the last committed version of that row from the version store and moves on. Readers never block writers, and writers never block readers. Writers can still block other writers — RCSI is not magic — but the reader-writer conflict, which is the vast majority of blocking I see in the field, simply disappears.</p>
+
+<p class="text-gray-300 leading-relaxed">The key detail is that nothing in the application changes. RCSI changes what the READ COMMITTED isolation level means for that database. Every plain SELECT, every ORM query, every report that was already running under READ COMMITTED starts reading versioned rows the moment you flip the setting. There is no code to rewrite and no connection string to change.</p>
+
+<p class="text-gray-300 leading-relaxed">One important distinction: RCSI is not the same as SNAPSHOT isolation. SNAPSHOT is opt-in per session — a connection has to ask for it, and the database needs <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">ALLOW_SNAPSHOT_ISOLATION</code> turned on. RCSI changes the default behaviour of the whole database. And unlike SNAPSHOT, RCSI never throws an update-conflict error (error 3960) when two writers touch the same row — the second writer simply waits, as it always did.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. How to enable it without causing an incident</h2>
+
+<p class="text-gray-300 leading-relaxed">First, check whether it is already on. On a surprising number of systems, someone enabled it years ago and nobody remembers:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>SELECT
+    name,
+    is_read_committed_snapshot_on
+FROM sys.databases
+WHERE name = DB_NAME();</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If it is off, the command to enable it is one line. The catch is in how it takes effect: the setting only flips once every transaction that was active when you ran the command has finished. On a busy system that can take a while, and while you wait, the database is in transition. Never run it in the middle of the working day on a database with long-running transactions. Run it in a maintenance window, and check for long-running transactions first:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: running this at 10 AM on a busy OLTP database
+-- The command waits for every active transaction to finish
+-- and your session sits there looking hung.
+ALTER DATABASE SalesDB SET READ_COMMITTED_SNAPSHOT ON;
+
+-- GOOD: check for long transactions, then enable in a window
+SELECT
+    t.transaction_id,
+    DATEDIFF(MINUTE, t.transaction_begin_time, GETDATE()) AS minutes_open,
+    s.program_name,
+    s.login_name
+FROM sys.dm_tran_active_transactions t
+JOIN sys.dm_exec_sessions s
+    ON s.session_id = t.transaction_id
+WHERE t.transaction_begin_time &lt; DATEADD(MINUTE, -5, GETDATE());
+
+-- Then, in the maintenance window:
+ALTER DATABASE SalesDB SET READ_COMMITTED_SNAPSHOT ON;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If you truly cannot wait for the stragglers, you can force it with single-user mode, but that disconnects everyone — treat that as the emergency path, not the plan. And verify afterwards: the setting only counts once <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">is_read_committed_snapshot_on</code> reads 1, so re-run the check query before you declare victory.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. The costs nobody mentions until tempdb fills up</h2>
+
+<p class="text-gray-300 leading-relaxed">Row versions live in tempdb, so RCSI moves a cost you used to pay in locks into a cost you now pay in tempdb space and I/O. Every row that gets updated gains a 14-byte versioning tag, and every version stays in the version store until no active transaction could still need it. That last part is the trap: one long-running transaction — a report that runs for two hours, a forgotten open transaction in SSMS — pins every version created since it started, and the version store grows for as long as it stays open.</p>
+
+<p class="text-gray-300 leading-relaxed">Watch the version store after enabling RCSI, especially in the first week:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- How much version store is each database using right now?
+SELECT
+    DB_NAME(database_id) AS database_name,
+    reserved_page_count * 8 / 1024 AS version_store_mb
+FROM sys.dm_tran_version_store_space_usage;
+
+-- Which transaction is pinning the oldest versions?
+SELECT
+    t.transaction_id,
+    DATEDIFF(MINUTE, t.transaction_begin_time, GETDATE()) AS minutes_open,
+    s.program_name
+FROM sys.dm_tran_active_snapshot_database_transactions t
+JOIN sys.dm_exec_sessions s
+    ON s.session_id = t.transaction_id
+ORDER BY t.transaction_begin_time;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">On most systems the version store settles at a modest size and stays there. If it keeps growing, the cause is almost always a long-running transaction, not RCSI itself — find it, end it, and the store drains on its own. This is also why RCSI pairs badly with a tempdb that is already on fire: if tempdb is your bottleneck today, fix that first, then enable RCSI.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. When NOT to enable it</h2>
+
+<p class="text-gray-300 leading-relaxed">RCSI is the right default for most OLTP workloads, but not for all of them. Skip it — or at least test it hard first — when the workload is update-heavy with almost no readers, because then you are paying the versioning cost for blocking that barely exists. Skip it on a database whose tempdb is already undersized and cannot grow; version store pressure will trade blocking waits for tempdb waits, which is a worse problem to explain at 2 AM.</p>
+
+<p class="text-gray-300 leading-relaxed">Also test any application logic that depends on locking behaviour. A handful of patterns rely on a reader blocking until a writer commits — queue tables polled with locking hints, hand-rolled "claim this row" logic, code that treats a blocked read as a signal. Those patterns need to be found and rewritten before RCSI, because after RCSI the read returns the old version immediately instead of waiting, and the application silently does the wrong thing. Run it in a test environment with a realistic workload first, watch the version store, and only then schedule the production change.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">Closing Thoughts</h2>
+
+<p class="text-gray-300 leading-relaxed">Most blocking I investigate is not a bad query and not a missing index — it is readers and writers colliding under an isolation level that was designed for a quieter era. RCSI does not tune your queries or fix your schema. It removes the collision itself, and it does it without a single application change. The price is tempdb space and a 14-byte tag on updated rows, which is cheap compared to an application timing out every time someone runs a big update.</p>
+
+<p class="text-gray-300 leading-relaxed">If your blocking chains keep coming back to the same shape — one writer, a hundred waiting readers, all <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">LCK_M_S</code> — stop killing the blocker and change the rules instead. Check the setting, watch the version store, and make the maintenance window count.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: The DBA Handbook, Chapter 3 — locking, isolation levels, and deadlock mechanics.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
