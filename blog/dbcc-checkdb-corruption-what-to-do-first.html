@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DBCC CHECKDB found corruption: what to do before you panic — Rajesh Guntupalli</title>
+  <meta name="description" content="CHECKDB reported errors in your database. Don't run REPAIR_ALLOW_DATA_LOSS yet — scope the damage, restore from backup, and find the cause first." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Troubleshooting</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">DBCC CHECKDB found corruption: what to do before you panic</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>December 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">There is a special kind of silence that follows a CHECKDB failure. The job that has run green for two years suddenly reports consistency errors, the error log is full of messages you have never seen before, and everyone is looking at you. I have been in that room more than once, and the difference between a bad day and a disaster is almost never technical skill. It is the order you do things in.</p>
+
+<p class="text-gray-300 leading-relaxed">Corruption does not mean the database is lost. Most of the time it means a small number of damaged pages in a large database, and SQL Server gives you several ways to recover with zero data loss — if you do not destroy the evidence first. Here is the order I follow, and the mistakes I have watched people make at each step.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. Read the actual errors before you touch anything</h2>
+
+<p class="text-gray-300 leading-relaxed">The first thing most people do is re-run CHECKDB, hoping it was a fluke. The second thing they do is Google the error number. Both are fine, but neither is first. First, capture the full output of the failing CHECKDB run into a file, because you are about to run more commands and you do not want the original evidence to scroll away.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Capture everything: which objects, which pages, how many errors
+DBCC CHECKDB ('YourDatabase')
+WITH NO_INFOMSGS, ALL_ERRORMSGS, TABLERESULTS;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">What you are reading for: the object names and page IDs in the errors, and the error count at the end. Ten errors in one nonclustered index is a very different situation from two hundred errors across a heap that holds your orders table. Also check the SQL Server error log for errors 823, 824, and 825 — those are I/O errors reported by the storage layer, and they tell you whether the corruption is still happening right now or happened once in the past.</p>
+
+<p class="text-gray-300 leading-relaxed">While you are there, check <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">msdb.dbo.suspect_pages</code>. SQL Server logs every page it finds damaged during normal reads, so this table often shows damage CHECKDB has not even reported yet:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Every page SQL Server has caught failing, and when
+SELECT
+    database_id,
+    file_id,
+    page_id,
+    event_type,
+    error_count,
+    last_update_date
+FROM msdb.dbo.suspect_pages
+WHERE database_id = DB_ID('YourDatabase')
+ORDER BY last_update_date DESC;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">last_update_date</code> is recent and <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">error_count</code> is climbing, the underlying problem is still active — a dying disk, a bad controller, a storage driver bug — and no repair will hold until it is fixed. That is a call to your storage team, not a repair command.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. Do not run REPAIR_ALLOW_DATA_LOSS — not yet, maybe not ever</h2>
+
+<p class="text-gray-300 leading-relaxed">This is the mistake that turns a recoverable incident into permanent data loss. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">REPAIR_ALLOW_DATA_LOSS</code> does exactly what its name says: it deletes whatever it cannot fix. Rows, pages, entire extents — gone, silently, with no record of what was deleted. I have seen teams run it on a Friday afternoon and spend the following week discovering which customers' orders vanished.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: the nuclear option, run as a first step
+DBCC CHECKDB ('YourDatabase', REPAIR_ALLOW_DATA_LOSS);
+
+-- GOOD: understand the damage first, restore first,
+-- repair only when there is no backup to restore from
+DBCC CHECKDB ('YourDatabase') WITH NO_INFOMSGS, ALL_ERRORMSGS;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">There is one exception to this rule, and it is worth knowing: if the damage is confined to a nonclustered index, <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">REPAIR_REBUILD</code> is safe, because it simply rebuilds the index from the table data. But you only know the damage is confined to an index after you have read the CHECKDB output — which is step one, not step two.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. Restore is the first real fix — and page restore is the quiet hero</h2>
+
+<p class="text-gray-300 leading-relaxed">If you have good backups, corruption is a restore problem, not a repair problem. And you do not always need to restore the whole database. When CHECKDB reports a handful of damaged pages, page restore replaces just those pages from a backup while the rest of the database stays online — most of the time the application never notices.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- 1. Take a tail-log backup first so you lose nothing
+BACKUP LOG YourDatabase
+TO DISK = 'D:\Backups\YourDatabase_TailLog.trn'
+WITH NORECOVERY;
+
+-- 2. Restore only the damaged pages from the last full backup
+RESTORE DATABASE YourDatabase
+PAGE = '1:234567, 1:234568'
+FROM DISK = 'D:\Backups\YourDatabase_Full.bak'
+WITH NORECOVERY;
+
+-- 3. Roll forward with the log backups, then bring it online
+RESTORE LOG YourDatabase
+FROM DISK = 'D:\Backups\YourDatabase_Log.trn'
+WITH NORECOVERY;
+RESTORE LOG YourDatabase
+FROM DISK = 'D:\Backups\YourDatabase_TailLog.trn'
+WITH RECOVERY;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Two things to get right here. First, take the tail-log backup before anything else, because once you start restoring you cannot go back and capture the transactions that happened after the last log backup. Second, page restore only works for a small number of pages — the documented limit is 1,000 pages per file, and in practice you want to be well under that. If CHECKDB is reporting damage across thousands of pages, skip page restore and go straight to a full database restore.</p>
+
+<p class="text-gray-300 leading-relaxed">If a full restore is the answer, restore to a different database name first and run CHECKDB against the restored copy. That proves the backup is clean before you take the production database offline to swap it in. Restoring a corrupt backup over a corrupt database is the kind of mistake you only make once.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. When there is no good backup, repair in the right order</h2>
+
+<p class="text-gray-300 leading-relaxed">Sometimes the backups are corrupt too, or the last clean backup is three weeks old and the business would rather lose a few rows than three weeks of data. That is the only situation where repair belongs in the conversation, and even then it has an order.</p>
+
+<p class="text-gray-300 leading-relaxed">First, try <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">REPAIR_REBUILD</code>. It fixes what it can without deleting data, and it is the correct first attempt for index-only damage. Only if that fails do you consider <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">REPAIR_ALLOW_DATA_LOSS</code> — in single-user mode, after a full backup of the corrupt database exactly as it is, with the business owner in the room or on the call acknowledging that data will be deleted.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Snapshot the corrupt database before any repair attempt
+BACKUP DATABASE YourDatabase
+TO DISK = 'D:\Backups\YourDatabase_Corrupt_BeforeRepair.bak';
+
+-- Repair needs exclusive access
+ALTER DATABASE YourDatabase SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+
+-- Step 1: try the non-destructive repair first
+DBCC CHECKDB ('YourDatabase', REPAIR_REBUILD);
+
+-- Step 2: only if REPAIR_REBUILD reports errors it cannot fix
+DBCC CHECKDB ('YourDatabase', REPAIR_ALLOW_DATA_LOSS);
+
+-- Back to normal, then verify
+ALTER DATABASE YourDatabase SET MULTI_USER;
+DBCC CHECKDB ('YourDatabase') WITH NO_INFOMSGS;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">After any repair, run a full CHECKDB and confirm zero errors. Then go find out what data was lost: compare row counts against a reporting replica, a data warehouse, or yesterday's export. Repair does not tell you what it deleted — you have to work that out yourself, and the business needs to know.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. Find the cause, or it will happen again</h2>
+
+<p class="text-gray-300 leading-relaxed">Corruption has a cause, and in my experience it is almost never SQL Server itself. The usual suspects, in order: failing storage hardware, a storage driver or firmware bug, a bad disk controller or a RAID battery that died silently, and an administrator or process writing directly to the database files. That last one sounds impossible until you find the antivirus scan or the backup tool that opened an .mdf file.</p>
+
+<p class="text-gray-300 leading-relaxed">Work the list. Ask storage for the array's error logs for the same time window as the first 824 errors. Check whether the database files sit on storage that anything other than SQL Server can write to. Check whether a new driver or firmware was deployed in the days before the first suspect_pages entry. If the corruption is in tempdb only, restart SQL Server — tempdb is rebuilt on startup, and the cause is usually a bad query writing garbage through a sort or hash spill, not storage.</p>
+
+<p class="text-gray-300 leading-relaxed">And then fix the detection gap that let this surprise you. Corruption should be found by a scheduled job, not by a user reporting missing data.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">6. Make sure the next one is found by a job, not a user</h2>
+
+<p class="text-gray-300 leading-relaxed">CHECKDB should run on a schedule against every database, every week at minimum, and its output should go somewhere a human actually reads. A job that runs CHECKDB and throws the output away is barely better than not running it.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Weekly CHECKDB: fails the step on any error, so the
+-- Agent job alerts you instead of staying green
+DBCC CHECKDB ('YourDatabase') WITH NO_INFOMSGS;
+
+-- Also alert on the I/O errors themselves, as they happen
+-- SQL Server Agent alert on error 823, 824, and 825
+-- (severity 24 for 823/824, severity 10 for 825)</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Add Agent alerts for errors 823 and 824 (severity 24) and error 825 (severity 10) that page the on-call DBA the moment they occur. Error 825 is especially easy to ignore — it is only a warning that a read had to be retried — but it is often the first sign that a disk is starting to fail, days before CHECKDB finds the damage.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">Closing Thoughts</h2>
+
+<p class="text-gray-300 leading-relaxed">The order is the whole lesson: capture the errors, scope the damage, check whether the cause is still active, restore from backup, and only repair when there is no backup worth restoring — with the business in the room. Every step before the repair exists to make the repair unnecessary.</p>
+
+<p class="text-gray-300 leading-relaxed">Corruption is not a test of how fast you can type a repair command. It is a test of whether you can slow down for ten minutes while everyone around you is panicking. The databases that survive it are the ones whose DBAs had good backups and the discipline to use them first.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: The DBA Handbook — the backup and recovery chapters cover the restore side of this in full.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
