@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stop paying for idle SQL Server: the licensing, edition, and sizing traps that double your bill — Rajesh Guntupalli</title>
+  <meta name="description" content="Most SQL Server bills are inflated by idle capacity, unused Enterprise features, and oversized cloud tiers. Here's how to find the waste with T-SQL and cut it." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Cost Optimization</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Stop paying for idle SQL Server: the licensing, edition, and sizing traps that double your bill</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>December 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">Most SQL Server bills are not high because the database is expensive. They are high because nobody ever measured what the database actually does. I have walked into shops paying Enterprise prices for Standard workloads, running 16 vCores at 4% CPU, and keeping dev servers online all weekend for nobody. The waste is never one big mistake — it is five small ones, compounding every month.</p>
+
+<p class="text-gray-300 leading-relaxed">The good news: every one of these traps is measurable with T-SQL you can run today. Here are the five I check first.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. You are paying per core whether the core works or not</h2>
+
+<p class="text-gray-300 leading-relaxed">On-premises SQL Server is licensed per core, with a four-core minimum per server — and the license does not care whether those cores are idle. Before you buy more hardware or move a workload to the cloud, find out how many cores you are actually using.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- How many cores does SQL Server see, and how busy are they?
+SELECT
+    cpu_count AS licensed_cores_visible,
+    scheduler_count AS online_schedulers,
+    hyperthread_ratio
+FROM sys.dm_os_sys_info;
+
+-- Average CPU over the last hour, from the ring buffer
+SELECT TOP 10
+    record_id,
+    DATEADD(ms, -1 * (ts_now - [timestamp]), GETDATE()) AS event_time,
+    SQLProcessUtilization AS sql_cpu_percent,
+    SystemIdle AS idle_percent
+FROM (
+    SELECT
+        record.value('(./Record/@id)[1]', 'int') AS record_id,
+        record.value('(./Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'int') AS SystemIdle,
+        record.value('(./Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'int') AS SQLProcessUtilization,
+        [timestamp]
+    FROM (
+        SELECT [timestamp], CONVERT(xml, record) AS record
+        FROM sys.dm_os_ring_buffers
+        WHERE ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
+          AND record LIKE '%&lt;SystemHealth&gt;%'
+    ) AS x
+) AS y
+CROSS JOIN (SELECT cpu_ticks / (cpu_ticks / ms_ticks) AS ts_now
+            FROM sys.dm_os_sys_info) AS z
+ORDER BY record_id DESC;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If SQL CPU sits under 20% all day on a 16-core box, you are not short on hardware — you are long on licenses. Consolidate instances onto fewer cores with <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">max server memory</code> and affinity masks set deliberately, or move the workload to a smaller VM and bank the difference.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. Enterprise Edition features you pay for but never use</h2>
+
+<p class="text-gray-300 leading-relaxed">Enterprise Edition costs roughly four times Standard per core, and teams buy it for one feature — usually Always On Availability Groups or online index rebuilds — then never use another. Worse, some databases quietly use Enterprise-only features, which then blocks a downgrade to Standard later.</p>
+
+<p class="text-gray-300 leading-relaxed">Check what your databases actually depend on before renewal time, not after:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Enterprise-only features in use, per database
+-- Empty result = nothing blocks a move to Standard
+SELECT DB_NAME(database_id) AS database_name,
+       feature_name,
+       feature_id
+FROM sys.dm_db_persisted_sku_features;
+
+-- And which edition are you actually running?
+SELECT SERVERPROPERTY('Edition') AS edition,
+       SERVERPROPERTY('ProductVersion') AS version,
+       SERVERPROPERTY('ProductLevel') AS service_pack;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">If <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">sys.dm_db_persisted_sku_features</code> comes back empty and you are not using Availability Groups, partitioning, or online rebuilds, you are a Standard Edition shop paying Enterprise money. That conversation with your licensing rep is worth having before the next true-up, not during it.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. Your Azure SQL tier was sized for a spike that never came</h2>
+
+<p class="text-gray-300 leading-relaxed">In the cloud the trap flips: instead of buying too many cores once, you rent too many every hour. The database was sized for go-live traffic, the traffic never arrived, and the vCore count has sat untouched for a year.</p>
+
+<p class="text-gray-300 leading-relaxed">Azure SQL keeps the receipts. This shows your real resource usage over the last 24 hours:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Azure SQL Database: real CPU / IO / log usage vs. what you pay for
+SELECT
+    end_time,
+    avg_cpu_percent,
+    avg_data_io_percent,
+    avg_log_write_percent,
+    avg_memory_usage_percent,
+    dtu_limit
+FROM sys.dm_db_resource_stats
+ORDER BY end_time DESC;
+
+-- Rule of thumb: if avg_cpu_percent stays under 30%
+-- and the other counters stay under 50%, drop one tier
+-- and watch for a week. You can always scale back up.</code></pre>
+
+<p class="text-gray-300 leading-relaxed">The same logic applies to Managed Instance and to serverless databases, where the auto-pause setting is the cheapest feature in Azure: a dev database that pauses after an hour of inactivity costs a fraction of one that runs all night for nobody. Check the bill line by line — the database you forgot about is usually the most expensive one.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. Idle databases and dev servers running 24/7 for nobody</h2>
+
+<p class="text-gray-300 leading-relaxed">Every shop has them: the database from a project that ended in 2023, the restored copy of production someone needed "just for a day", the dev server that has been up since the last reorg. They cost storage, backup space, and — in the cloud — compute, forever.</p>
+
+<p class="text-gray-300 leading-relaxed">Find the ones nobody has touched:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Last read or write per database, from index usage stats
+-- (stats reset on restart, so pair this with your backup history)
+SELECT
+    DB_NAME(database_id) AS database_name,
+    MAX(last_user_seek)  AS last_seek,
+    MAX(last_user_scan)  AS last_scan,
+    MAX(last_user_lookup) AS last_lookup,
+    MAX(last_user_update) AS last_write
+FROM sys.dm_db_index_usage_stats
+GROUP BY database_id
+ORDER BY last_write;
+
+-- Databases with no user activity at all since the last restart
+SELECT name AS database_name, create_date
+FROM sys.databases
+WHERE database_id &gt; 4
+  AND name NOT IN (
+      SELECT DISTINCT DB_NAME(database_id)
+      FROM sys.dm_db_index_usage_stats
+      WHERE last_user_seek IS NOT NULL
+         OR last_user_scan IS NOT NULL
+         OR last_user_update IS NOT NULL
+  );</code></pre>
+
+<p class="text-gray-300 leading-relaxed">A database with no reads or writes in months is a candidate for detach-and-archive, not for another year of backups. Take a final backup, store it cheaply, detach the database, and reclaim the disk. If someone asks for it in six months, the backup is still there — and you just stopped paying rent on a ghost.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. Storage and backups you are paying for twice</h2>
+
+<p class="text-gray-300 leading-relaxed">The last trap hides in the storage bill. Uncompressed backups, indexes nobody reads, and retention policies that keep 90 days of backups "just in case" all add up — and unlike compute, storage costs grow quietly every single day.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BACKUP WITH COMPRESSION is the default you should have set years ago
+BACKUP DATABASE [YourDB]
+TO DISK = N'D:\Backups\YourDB.bak'
+WITH COMPRESSION, CHECKSUM, STATS = 10;
+
+-- Indexes that are maintained on every write but never read
+-- (each one costs storage AND slows every INSERT/UPDATE/DELETE)
+SELECT
+    OBJECT_NAME(i.object_id) AS table_name,
+    i.name AS index_name,
+    ius.user_seeks + ius.user_scans + ius.user_lookups AS total_reads,
+    ius.user_updates AS writes_maintained
+FROM sys.indexes i
+LEFT JOIN sys.dm_db_index_usage_stats ius
+    ON ius.object_id = i.object_id
+   AND ius.index_id = i.index_id
+   AND ius.database_id = DB_ID()
+WHERE i.index_id &gt; 1
+  AND ius.user_seeks = 0
+  AND ius.user_scans = 0
+  AND ius.user_lookups = 0
+  AND ius.user_updates &gt; 0
+ORDER BY writes_maintained DESC;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Backup compression typically cuts backup size by 60–80% and backup time with it. Dropping unread indexes reclaims storage and speeds up writes — the only cost is the courage to drop something that "might be needed someday". Check the read count first; the DMV already told you the answer is no.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">Closing Thoughts</h2>
+
+<p class="text-gray-300 leading-relaxed">None of this requires a FinOps platform or a licensing consultant. Run the five queries above, write down what they say, and take the list to whoever signs the bill. The pattern I see every time: the biggest savings come from the smallest decisions — one tier down, one edition down, one ghost database archived, one auto-pause enabled.</p>
+
+<p class="text-gray-300 leading-relaxed">Do this check twice a year. Workloads shrink, projects end, and the bill never corrects itself.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: Stop Overpaying for SQL Server, Chapters 7 and 10 — right-sizing your tier and detecting idle databases.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
