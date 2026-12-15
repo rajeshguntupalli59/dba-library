@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hybrid search in SQL Server: vector + full-text + filters, ranked together — Rajesh Guntupalli</title>
+  <meta name="description" content="Pure vector search misses exact SKUs and names; pure keyword search misses meaning. Combine VECTOR_DISTANCE, full-text rank, and hard filters with Reciprocal Rank Fusion in one T-SQL query." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">AI + Databases</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Hybrid search in SQL Server: vector + full-text + filters, ranked together</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>December 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">Every AI search demo looks magical until a real user types a real query. They search for an exact SKU, a policy number, or a person's name — and the vector search cheerfully returns ten documents that are <em>about</em> SKUs, policies, and people, but not the one they asked for. Then someone switches back to keyword search, and now "how do I get my money back" finds nothing, because the document says "refund policy" and never uses those words.</p>
+
+<p class="text-gray-300 leading-relaxed">Neither engine is broken. They answer different questions. Vector search answers "what means something similar to this?" Full-text search answers "what contains these exact terms?" Production search needs both, plus the hard filters your business rules demand — tenant, status, date, permissions — all ranked into one list. SQL Server can do all of that in a single query. Here is how I build it.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. Know what each engine is actually good at</h2>
+
+<p class="text-gray-300 leading-relaxed">Embeddings compress meaning into a vector, so they are brilliant at paraphrases, synonyms, and vague natural-language questions. They are terrible at exact identifiers. To an embedding model, <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">INV-2026-88410</code> and <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">INV-2026-88411</code> look almost identical — which is precisely the problem when the user wants one specific invoice.</p>
+
+<p class="text-gray-300 leading-relaxed">Full-text search is the mirror image. It is exact, fast, and honest about rare terms: a part number that appears in exactly one document will rank that document first, every time. But it has no idea that "money back" and "refund" are the same idea.</p>
+
+<p class="text-gray-300 leading-relaxed">So the design rule is simple: never pick one. Run both, and merge the rankings. The rest of this post is about merging them correctly — because the naive ways of merging are where hybrid search goes wrong.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. Filter first, rank second — never the other way around</h2>
+
+<p class="text-gray-300 leading-relaxed">The most common hybrid search bug I see is filtering <em>after</em> taking the top N. The query grabs the 10 nearest vectors in the whole table, then applies <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">WHERE TenantId = @TenantId AND Status = 'Published'</code> — and returns three rows, or zero, even though hundreds of matching documents exist. The other seven slots were spent on other tenants' documents you were never allowed to show.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: rank the whole table, then filter. Slots get wasted
+-- on rows this user can never see.
+SELECT TOP (10) *
+FROM (
+    SELECT DocumentId, Title, TenantId, Status,
+           VECTOR_DISTANCE('cosine', Embedding, @QueryVector) AS Distance
+    FROM dbo.Documents
+    ORDER BY Distance
+) AS Nearest
+WHERE TenantId = @TenantId AND Status = 'Published';
+
+-- GOOD: the filter defines the candidate set, ranking happens inside it.
+SELECT TOP (50) DocumentId, Title,
+       VECTOR_DISTANCE('cosine', Embedding, @QueryVector) AS Distance
+FROM dbo.Documents
+WHERE TenantId = @TenantId
+  AND Status = 'Published'
+ORDER BY Distance;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Two details matter here. First, pull more candidates than you need — top 50 from each engine to produce a final top 10 gives the merge step something to work with. Second, filters are not relevance signals. A document from the wrong tenant is not "less relevant," it is inadmissible, so it should never enter the candidate set at all. That distinction is also what keeps you out of trouble when the filter is a security boundary rather than a preference.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. Don't add the scores — fuse the ranks</h2>
+
+<p class="text-gray-300 leading-relaxed">Your first instinct will be to combine the two scores with arithmetic: cosine distance plus full-text rank, maybe weighted. Resist it. The two numbers live on completely different scales — cosine distance sits between 0 and 2, full-text <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">RANK</code> runs 0 to 1000 and shifts with corpus size — so any formula you invent will silently favor one engine, and the balance will drift as your data grows.</p>
+
+<p class="text-gray-300 leading-relaxed">The standard fix is Reciprocal Rank Fusion (RRF). Ignore the raw scores; use only each document's <em>position</em> in each list. A document's fused score is the sum of <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">1 / (60 + rank)</code> across both lists. The constant 60 dampens the difference between rank 1 and rank 2 so one engine can't completely dominate. A document that ranks well in <em>both</em> lists beats a document that ranks first in one and nowhere in the other — which is exactly the behavior you want.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>DECLARE @QueryText   NVARCHAR(400) = N'how do I get my money back for INV-2026-88410';
+DECLARE @QueryVector VECTOR(1536)  = @EmbeddingFromApp;  -- same model as stored vectors
+DECLARE @TenantId    INT           = 42;
+
+WITH VectorHits AS (
+    SELECT TOP (50) DocumentId,
+           ROW_NUMBER() OVER (
+               ORDER BY VECTOR_DISTANCE('cosine', Embedding, @QueryVector)
+           ) AS Rnk
+    FROM dbo.Documents
+    WHERE TenantId = @TenantId AND Status = 'Published'
+    ORDER BY VECTOR_DISTANCE('cosine', Embedding, @QueryVector)
+),
+TextHits AS (
+    SELECT TOP (50) ft.[KEY] AS DocumentId,
+           ROW_NUMBER() OVER (ORDER BY ft.RANK DESC) AS Rnk
+    FROM FREETEXTTABLE(dbo.Documents, (Title, Body), @QueryText, 50) AS ft
+    JOIN dbo.Documents AS d ON d.DocumentId = ft.[KEY]
+    WHERE d.TenantId = @TenantId AND d.Status = 'Published'
+)
+SELECT TOP (10)
+       d.DocumentId,
+       d.Title,
+       COALESCE(1.0 / (60 + v.Rnk), 0)
+     + COALESCE(1.0 / (60 + t.Rnk), 0) AS FusedScore
+FROM VectorHits AS v
+FULL OUTER JOIN TextHits AS t
+    ON t.DocumentId = v.DocumentId
+JOIN dbo.Documents AS d
+    ON d.DocumentId = COALESCE(v.DocumentId, t.DocumentId)
+ORDER BY FusedScore DESC;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Read that query once and you have the whole pattern: two candidate lists, each pre-filtered, each reduced to ranks, merged with a <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">FULL OUTER JOIN</code> so a document found by only one engine still competes. The exact-invoice document wins the text list outright; the refund-policy document wins the vector list; a document matching both floats to the top.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. Weight the engines by query shape, not by gut feel</h2>
+
+<p class="text-gray-300 leading-relaxed">RRF treats both lists equally by default, but some queries clearly belong to one engine. A short query full of digits and dashes is an identifier lookup — trust full-text more. A long natural-language question is a meaning lookup — trust vectors more. You can express that by multiplying each side's contribution:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Identifier-heavy query: text list counts double.
+-- Flip the weights for long natural-language questions.
+SELECT TOP (10)
+       d.DocumentId, d.Title,
+       COALESCE(1.0 / (60 + v.Rnk), 0)
+     + COALESCE(2.0 / (60 + t.Rnk), 0) AS FusedScore
+FROM VectorHits AS v
+FULL OUTER JOIN TextHits AS t ON t.DocumentId = v.DocumentId
+JOIN dbo.Documents AS d
+    ON d.DocumentId = COALESCE(v.DocumentId, t.DocumentId)
+ORDER BY FusedScore DESC;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Keep the weights boring — 1.0 and 2.0, not 1.37. If you find yourself fine-tuning the third decimal place, the real problem is almost always upstream: chunking that splits answers across documents, stale embeddings after a model change, or a full-text index that was never rebuilt after a bulk load. Fix the inputs before you tune the arithmetic.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. Prove it with a golden set before you ship it</h2>
+
+<p class="text-gray-300 leading-relaxed">"Search feels better" is not a measurement. Before hybrid search goes live, build a golden set: 30 to 50 real queries — pulled from support tickets and search logs, not invented at your desk — each with the document that <em>should</em> come back. Include the awkward ones on purpose: exact IDs, misspellings, vague questions, and queries that must return nothing for a given tenant.</p>
+
+<p class="text-gray-300 leading-relaxed">Then run all three variants against it — vector-only, text-only, hybrid — and record where the expected document lands. The metric that matters is simple: how often is the right answer in the top 10, and how often is it first? In my experience hybrid wins the top-10 count almost every time, and the cases where it loses point straight at a data problem worth fixing anyway.</p>
+
+<p class="text-gray-300 leading-relaxed">Keep that golden set in source control and re-run it whenever you change the embedding model, the chunking, or the weights. Search quality regresses silently; a five-minute script is the difference between noticing in a pull request and noticing in a support ticket.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">Closing Thoughts</h2>
+
+<p class="text-gray-300 leading-relaxed">Hybrid search is not an exotic AI feature. It is two mature SQL Server capabilities — full-text indexes that have existed for decades and native vectors that now live in the same table — combined with one honest merging rule. Filter before you rank, fuse ranks instead of scores, weight by query shape, and measure against real queries.</p>
+
+<p class="text-gray-300 leading-relaxed">Do that, and the user who types an invoice number and the user who types a sentence both get the document they came for — from one query, in one database, with your tenant and permission filters enforced where they belong.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: RAG on SQL Server — the chapters on retrieval quality, chunking, and ranking the chunks you feed the model.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
