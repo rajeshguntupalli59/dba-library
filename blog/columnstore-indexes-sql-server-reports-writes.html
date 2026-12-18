@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Columnstore indexes in SQL Server: when reports fly and when writes crawl — Rajesh Guntupalli</title>
+  <meta name="description" content="Columnstore can turn a 40-second report into a 2-second one — or turn a healthy OLTP table into a write bottleneck. How rowgroups, batch mode, and the delta store decide which one you get." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Performance</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Columnstore indexes in SQL Server: when reports fly and when writes crawl</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>December 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">Every DBA has heard the columnstore story: someone puts one on the big fact table and the monthly report drops from 40 seconds to 2. What gets told less often is the other story — someone puts one on a busy transactional table, and now every single-row update pays a tax, deletes pile up as dead weight, and the "fast" index is the slowest thing on the server.</p>
+
+<p class="text-gray-300 leading-relaxed">Both stories are true. Columnstore is not a faster B-tree; it is a completely different storage engine with completely different strengths. Once you understand how it stores data, the decision of where it belongs stops being a guess.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. What columnstore actually does differently</h2>
+
+<p class="text-gray-300 leading-relaxed">A normal (rowstore) index stores whole rows side by side on pages. A columnstore index stores each column separately, in chunks called <strong class="text-white">rowgroups</strong> of up to about a million rows. Because all the values of one column sit together, they compress extremely well — a status column with four distinct values, or a date column that only moves forward, shrinks to a fraction of its rowstore size. Ten-to-one compression on fact tables is common, not exceptional.</p>
+
+<p class="text-gray-300 leading-relaxed">Three consequences follow. First, a report that touches 4 columns of a 30-column table reads only those 4 columns. Second, SQL Server stores the minimum and maximum value of each column segment, so a query filtering on last month can skip entire rowgroups without reading them — that is <strong class="text-white">segment elimination</strong>, and it is why loading data in date order matters so much. Third, queries can run in <strong class="text-white">batch mode</strong>, processing roughly a thousand rows at a time instead of one row at a time, which is where the dramatic aggregation speedups come from.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. When it wins: big scans that aggregate</h2>
+
+<p class="text-gray-300 leading-relaxed">The ideal candidate is a large table — think millions of rows and growing — that reporting queries scan and summarise: sales by month and region, events by type and day, usage by customer. The query reads a lot, returns a little, and touches a handful of columns. That is exactly the shape columnstore was built for.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- The report: scan millions of rows, return a few dozen
+SELECT  Region,
+        DATEFROMPARTS(YEAR(OrderDate), MONTH(OrderDate), 1) AS OrderMonth,
+        SUM(Amount)  AS Revenue,
+        COUNT(*)     AS Orders
+FROM    dbo.SalesFact
+WHERE   OrderDate &gt;= '2026-01-01'
+GROUP BY Region,
+        DATEFROMPARTS(YEAR(OrderDate), MONTH(OrderDate), 1);
+
+-- BAD for this query: a rowstore index still reads whole rows,
+-- one row at a time, for every row in the date range.
+
+-- GOOD: replace the clustered index with a clustered columnstore
+CREATE CLUSTERED COLUMNSTORE INDEX CCI_SalesFact
+ON dbo.SalesFact;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Before and after, run the report with <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">SET STATISTICS IO, TIME ON</code> and compare logical reads and elapsed time. On a real fact table the difference is not subtle, and the table usually ends up smaller on disk than it was before. That combination — faster <em>and</em> smaller — is why columnstore is the first thing I reach for on reporting tables.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. When it hurts: point lookups and row-at-a-time writes</h2>
+
+<p class="text-gray-300 leading-relaxed">Now flip the workload. An application fetching one order by ID, updating one status, deleting one expired session — thousands of times a minute. A B-tree seek does that in a few page reads. Columnstore has no seek; it is built to scan segments, so single-row operations are comparatively expensive, and updates are handled as a delete plus an insert into a side structure called the <strong class="text-white">delta store</strong>.</p>
+
+<p class="text-gray-300 leading-relaxed">That delta store is the part people miss. New and changed rows land in ordinary rowstore delta rowgroups first, and only get compressed into columnstore segments later, once a rowgroup fills up (around a million rows) or maintenance forces it. Trickle-load a table a few hundred rows at a time and you can end up with many small, uncompressed rowgroups that every query has to wade through. Deleted and updated rows also linger inside compressed segments as deleted-row markers until a rebuild physically removes them, so a heavily updated table slowly fills with ghosts that scans still have to step over.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: single-row updates against a clustered columnstore,
+-- repeated thousands of times a minute by the application
+UPDATE dbo.Orders
+SET    Status = 'Shipped'
+WHERE  OrderID = @OrderID;
+
+-- GOOD: keep the OLTP table rowstore for point operations,
+-- and add a NONCLUSTERED columnstore for the reporting queries
+CREATE NONCLUSTERED COLUMNSTORE INDEX NCCI_Orders_Reporting
+ON dbo.Orders (OrderDate, Region, Status, Amount);</code></pre>
+
+<p class="text-gray-300 leading-relaxed">That second pattern — rowstore table, nonclustered columnstore on the reporting columns — is the one I use most in practice. The application keeps its fast seeks and updates, the reports get batch-mode scans over compressed columns, and SQL Server maintains both. You pay extra storage and some write overhead, so include only the columns reports actually use.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. Load in batches, and keep rowgroups healthy</h2>
+
+<p class="text-gray-300 leading-relaxed">Columnstore rewards bulk loading. Insert in batches of at least 102,400 rows and SQL Server can compress directly into a rowgroup; smaller inserts go through the delta store and wait. If your ETL trickles, stage the rows and load them in one set-based insert instead. And load in the order reports filter on — usually date — so segment elimination can skip whole rowgroups.</p>
+
+<p class="text-gray-300 leading-relaxed">Then check the physical health regularly. This query shows rowgroup sizes and how many deleted rows are hiding inside them:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>SELECT  OBJECT_NAME(object_id) AS TableName,
+        row_group_id,
+        state_desc,               -- COMPRESSED, OPEN, CLOSED, TOMBSTONE
+        total_rows,
+        deleted_rows,
+        size_in_bytes / 1024 / 1024 AS SizeMB
+FROM    sys.dm_db_column_store_row_group_physical_stats
+WHERE   OBJECT_NAME(object_id) = 'SalesFact'
+ORDER BY row_group_id;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Healthy looks like: most rowgroups COMPRESSED with close to a million rows, deleted_rows near zero. Unhealthy looks like: many small OPEN rowgroups (trickle loading), or deleted_rows climbing toward 10–20% of total_rows (heavy updates). The fixes are <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">ALTER INDEX ... REORGANIZE</code> to compress closed delta rowgroups and merge small ones, and a <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">REBUILD</code> when deleted rows pile up — scheduled in a maintenance window, because a rebuild of a big columnstore is real work.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Light touch: compress closed delta rowgroups, merge small ones.
+-- Online, and cheap enough for a regular maintenance job.
+ALTER INDEX CCI_SalesFact ON dbo.SalesFact REORGANIZE;
+
+-- Heavy touch: physically remove deleted rows and recompress.
+-- Do this in a window, and only when the health query says so.
+ALTER INDEX CCI_SalesFact ON dbo.SalesFact REBUILD;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">One more habit worth building: after a big historical load, check that the rowgroups actually compressed. A load that failed halfway, or one that inserted in small batches from an application loop, can leave a table that <em>has</em> a columnstore index but is quietly serving most queries from uncompressed delta rowgroups — all of the write overhead, none of the read benefit. The health query above catches it in seconds; without it, you can run that way for months and conclude columnstore "didn't help".</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. The decision checklist I actually use</h2>
+
+<p class="text-gray-300 leading-relaxed">Before creating one, I ask five questions. Is the table large — at least a million rows, ideally far more? (Below that, rowgroups never fill and you get the overhead without the payoff.) Do the slow queries scan and aggregate rather than seek single rows? Are writes mostly bulk inserts or appends, with updates and deletes rare? Can loads be batched and ordered by the main filter column? And have I measured — same report, before and after, with logical reads and elapsed time, not just "it felt faster"?</p>
+
+<p class="text-gray-300 leading-relaxed">If the answers are yes, columnstore is often the single biggest performance win available on that table, with a storage saving thrown in. If writes are row-at-a-time and queries are point lookups, keep the B-tree and spend your effort on ordinary index design instead. And if the table is genuinely both — heavy OLTP <em>and</em> heavy reporting — that is the nonclustered columnstore case from section 3, tested under a realistic write load before it goes anywhere near production.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">Closing Thoughts</h2>
+
+<p class="text-gray-300 leading-relaxed">Columnstore failures are almost never columnstore's fault. They are workload mismatches: an analytics engine asked to do transactional work, or a trickle load feeding an engine that wants batches. Match the engine to the shape of the work — scans and aggregates in, point lookups and single-row updates out — and it is one of the most satisfying tools in SQL Server.</p>
+
+<p class="text-gray-300 leading-relaxed">Start with your biggest reporting table, measure honestly, and check the rowgroup health query a week later. The numbers will tell you whether you have found your 40-seconds-to-2 story.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: The DBA Handbook — the chapters on index design and storage internals.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
