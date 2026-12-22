@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Archiving huge tables in SQL Server: partition switching instead of DELETE — Rajesh Guntupalli</title>
+  <meta name="description" content="Deleting 200 million old rows logs every row, escalates locks, and bloats the transaction log. Partition switching removes a month of data as a metadata change — here is the setup, the switch, and the gotchas." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Troubleshooting</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Archiving huge tables in SQL Server: partition switching instead of DELETE</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>December 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">Every growing system eventually gets the same ticket: "the Orders table has 900 million rows, we only need two years online, archive the rest." And every DBA's first instinct — a big <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">DELETE</code> — is the most expensive way to do it. I have watched a single archive delete run for nine hours, grow the transaction log by 180 GB, and block checkout queries the whole time.</p>
+
+<p class="text-gray-300 leading-relaxed">There is a better tool built for exactly this: table partitioning with partition switching. Done right, removing a month of history takes under a second, generates almost no log, and never touches the rows you are keeping. Here is how it works and where it bites.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. Why DELETE is the expensive way out</h2>
+
+<p class="text-gray-300 leading-relaxed">A <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">DELETE</code> is fully logged, row by row. Every row removed writes log records, updates every index on the table, and holds locks until the transaction commits. Delete enough rows in one statement and lock escalation promotes your row locks to a table lock — now nobody writes to the table at all. Batching the delete into chunks of 5,000 fixes the locking, but you are still paying full logging and index maintenance for every single row, and the freed pages stay in the file as empty space your backups keep carrying around.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: one giant logged operation, lock escalation, log explosion
+DELETE FROM dbo.Orders
+WHERE OrderDate &lt; '2024-01-01';
+
+-- LESS BAD: batched, but still logs and maintains indexes per row
+WHILE 1 = 1
+BEGIN
+    DELETE TOP (5000) FROM dbo.Orders
+    WHERE OrderDate &lt; '2024-01-01';
+    IF @@ROWCOUNT = 0 BREAK;
+END</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Batched deletes are the right emergency move on a table you cannot restructure today. But if archiving is a recurring job — monthly, quarterly, yearly — you are paying that cost forever. Partitioning pays it once, up front, in design.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. The idea: a partition is just metadata</h2>
+
+<p class="text-gray-300 leading-relaxed">A partitioned table is one logical table whose rows are physically split into partitions by a <strong class="text-white">partition function</strong> — usually on a date column, one partition per month. Each partition is stored like its own table underneath, with its own pages and its own slice of every aligned index.</p>
+
+<p class="text-gray-300 leading-relaxed">That physical separation is the whole trick. Because January 2024 lives in its own partition, "remove January 2024" does not mean deleting millions of rows. It means reassigning that partition's pages to a different table — a metadata change in the system catalog. No row-by-row logging, no index maintenance, no scanning the data you keep. The operation is called <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">ALTER TABLE ... SWITCH PARTITION</code>, and it typically completes in milliseconds regardless of how many rows the partition holds.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. Setting up monthly partitions</h2>
+
+<p class="text-gray-300 leading-relaxed">Three objects: a partition function defining the boundaries, a partition scheme mapping partitions to filegroups, and the table created on the scheme. Use <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">RANGE RIGHT</code> so each boundary value starts a new partition — with monthly boundaries on the first of the month, every partition is exactly one calendar month.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Boundaries: everything before 2024-01, then one partition per month
+CREATE PARTITION FUNCTION pf_OrdersByMonth (datetime2(0))
+AS RANGE RIGHT FOR VALUES
+    ('2024-01-01', '2024-02-01', '2024-03-01', '2024-04-01');
+
+-- All partitions on PRIMARY to keep it simple;
+-- separate filegroups per year are an option, not a requirement
+CREATE PARTITION SCHEME ps_OrdersByMonth
+AS PARTITION pf_OrdersByMonth ALL TO ([PRIMARY]);
+
+CREATE TABLE dbo.Orders
+(
+    OrderId   bigint       NOT NULL,
+    OrderDate datetime2(0) NOT NULL,
+    CustomerId int         NOT NULL,
+    Total     decimal(12,2) NOT NULL,
+    CONSTRAINT PK_Orders PRIMARY KEY CLUSTERED (OrderDate, OrderId)
+)
+ON ps_OrdersByMonth (OrderDate);</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Two details matter here. First, the partitioning column must be part of every unique index, including the primary key — that is why <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">OrderDate</code> leads the clustered key. SQL Server cannot enforce uniqueness across partitions it cannot see together, so the partition key rides along. Second, every index you create on the table should be created on the partition scheme too, so it is <strong class="text-white">aligned</strong> — split the same way as the table. A non-aligned index will block switching later, which is exactly when you will discover it.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. The switch itself</h2>
+
+<p class="text-gray-300 leading-relaxed">To archive a partition, you need a staging table with the identical structure — same columns, same indexes, same filegroup — plus a check constraint proving it can only hold that partition's range. Then one statement moves the data.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Staging table: identical structure, NOT partitioned
+CREATE TABLE dbo.Orders_Archive_2024_01
+(
+    OrderId   bigint       NOT NULL,
+    OrderDate datetime2(0) NOT NULL,
+    CustomerId int         NOT NULL,
+    Total     decimal(12,2) NOT NULL,
+    CONSTRAINT PK_Orders_Archive PRIMARY KEY CLUSTERED (OrderDate, OrderId),
+    CONSTRAINT CK_Orders_Archive_Range
+        CHECK (OrderDate &gt;= '2024-01-01' AND OrderDate &lt; '2024-02-01')
+)
+ON [PRIMARY];
+
+-- Which partition number holds January 2024?
+SELECT $PARTITION.pf_OrdersByMonth('2024-01-15') AS PartitionNumber;
+
+-- The switch: metadata only, milliseconds even for 50M rows
+ALTER TABLE dbo.Orders
+SWITCH PARTITION 2 TO dbo.Orders_Archive_2024_01;
+
+-- Now the archive table is an ordinary table:
+-- back it up, move it, compress it, or drop it — your choice
+DROP TABLE dbo.Orders_Archive_2024_01;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">Notice what did not happen: no log flood, no lock escalation, no hours of blocking. The pages that held January now belong to the archive table. Dropping that table afterwards is also a metadata operation. Compare that with the batched delete loop grinding through the same rows — the difference is not a percentage, it is orders of magnitude.</p>
+
+<p class="text-gray-300 leading-relaxed">The same mechanism works in reverse for loading: build next month's data in a staging table, index it offline, then switch it in. Bulk loads stop competing with live queries entirely.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. The gotchas that bite in production</h2>
+
+<p class="text-gray-300 leading-relaxed"><strong class="text-white">Foreign keys block switching.</strong> If another table references your partitioned table, or it references others, the switch fails. This is the most common reason a partitioning project stalls. The usual answer is that fact-style tables headed for archiving should not carry inbound foreign keys — enforce integrity in the load process instead, and keep the archive path clean.</p>
+
+<p class="text-gray-300 leading-relaxed"><strong class="text-white">Everything must match.</strong> Columns, data types, nullability, indexes, compression settings, filegroup — the staging table must mirror the partition exactly, or the switch errors out. Script the staging table from the source definition rather than typing it from memory, and test the switch in a restored copy before the maintenance window, not during it.</p>
+
+<p class="text-gray-300 leading-relaxed"><strong class="text-white">You need a sliding window.</strong> Partitions are not set-and-forget. Each month you <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">SPLIT</code> a new boundary at the top end for incoming data and switch out and <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">MERGE</code> the oldest boundary at the bottom. Automate it in a SQL Agent job and alert if it fails — the failure mode of forgetting is silent: new rows pile into the last partition, and your neat monthly archive quietly becomes one giant partition you cannot switch.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- Monthly maintenance: add next month, retire the oldest boundary
+ALTER PARTITION SCHEME ps_OrdersByMonth NEXT USED [PRIMARY];
+ALTER PARTITION FUNCTION pf_OrdersByMonth()
+    SPLIT RANGE ('2024-05-01');
+
+-- After switching out January's partition, merge its boundary away
+ALTER PARTITION FUNCTION pf_OrdersByMonth()
+    MERGE RANGE ('2024-01-01');</code></pre>
+
+<p class="text-gray-300 leading-relaxed">One more: always split an <em>empty</em> partition. Splitting a partition that already holds data forces SQL Server to move rows between partitions — fully logged, exactly the cost you were avoiding. Split ahead of time, while the future partition is still empty, and it is another metadata-only operation.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">6. If your table is not partitioned yet</h2>
+
+<p class="text-gray-300 leading-relaxed">Most tables that need archiving were not born partitioned, and converting a live 900-million-row table is a project, not a statement. The standard path: create the new partitioned table beside the old one, copy data across in partition-sized batches (or switch whole chunks in from staging tables), rebuild the indexes aligned, then rename tables in a short cutover window. On Enterprise edition much of this can be done online; on Standard edition — where partitioning has been available since SQL Server 2016 SP1 — plan the window honestly.</p>
+
+<p class="text-gray-300 leading-relaxed">Until that project lands, keep the batched delete loop, run it off-peak, and watch the log. But treat it as the bridge, not the destination. Every month you delay, the table gets bigger and the eventual conversion gets longer.</p>
+
+<p class="text-gray-300 leading-relaxed">The takeaway: archiving is a data-lifecycle design decision, not a cleanup query. Partition by the date you archive by, keep indexes aligned, automate the sliding window, and removing history becomes a one-second metadata change instead of the scariest job on your calendar.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: The DBA Handbook — the chapters on storage internals and table partitioning.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
