@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resource Governor in SQL Server: stop one report from starving your OLTP workload — Rajesh Guntupalli</title>
+  <meta name="description" content="One analyst's report can take every CPU on the box and stall checkout. Resource Governor puts reporting in its own pool with CPU, memory-grant, and parallelism caps — here is the setup, the classifier, and the traps." />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-gray-100 font-sans antialiased">
+  <nav class="fixed top-0 left-0 right-0 z-50 border-b border-gray-800/60 bg-gray-950/90 backdrop-blur-md">
+    <div class="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
+      <a href="../index.html" class="flex items-center gap-2 group">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        </div>
+        <span class="text-sm font-bold text-white group-hover:text-blue-300 transition">Rajesh Guntupalli</span>
+      </a>
+      <div class="flex items-center gap-1 text-xs">
+        <a href="../index.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Home</a>
+        <a href="../products.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Products</a>
+        <a href="../book.html"     class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Books</a>
+        <a href="index.html"       class="px-3 py-1.5 text-white bg-gray-800 rounded-md">Blog</a>
+        <a href="../interview-questions.html" class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">Questions</a>
+        <a href="../about.html"    class="px-3 py-1.5 text-gray-400 hover:text-white hover:bg-gray-800/60 rounded-md transition">About</a>
+        <a href="https://rajeshguntupalli59.github.io/querylab/"
+           class="ml-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition">Get Free Tools</a>
+      </div>
+    </div>
+  </nav>
+  <article class="pt-28 pb-24 px-6 max-w-3xl mx-auto">
+    <div class="flex gap-2 mb-5"><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">SQL Server</span><span class="px-2 py-0.5 bg-blue-900/40 border border-blue-800/40 text-blue-300 text-xs rounded-full">Troubleshooting</span></div>
+    <h1 class="text-4xl font-extrabold mb-4 leading-tight">Resource Governor in SQL Server: stop one report from starving your OLTP workload</h1>
+    <div class="flex items-center gap-3 text-xs text-gray-500 mb-10 pb-8 border-b border-gray-800/60">
+      <span>Rajesh Guntupalli</span><span>·</span><span>December 2026</span><span>·</span><span>6 min read</span>
+    </div>
+    <div class="space-y-4 text-sm">
+<p class="text-gray-300 leading-relaxed">It is 10:04 AM. Checkout latency triples, the app team pages you, and <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">sys.dm_exec_requests</code> shows the culprit instantly: one reporting query, parallel across every scheduler, holding a 40 GB memory grant, scanning three years of orders. Nothing is blocked. Nothing is broken. The report is simply allowed to take everything, and SQL Server — fairly, by design — lets it.</p>
+
+<p class="text-gray-300 leading-relaxed">Killing the query fixes the morning. It does not fix the next morning. The durable fix is Resource Governor: put reporting in its own pool, cap what that pool can consume, and let OLTP keep the resources it needs even while the report runs. Here is how I set it up, and the settings people get wrong.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">1. The three moving parts</h2>
+
+<p class="text-gray-300 leading-relaxed">Resource Governor has exactly three concepts. A <strong>resource pool</strong> is a slice of CPU and memory. A <strong>workload group</strong> lives inside a pool and carries per-request limits — memory grant size, grant wait time, max degree of parallelism, concurrent requests. A <strong>classifier function</strong> runs at login and routes each new session into a workload group based on who connected and from what application.</p>
+
+<p class="text-gray-300 leading-relaxed">Two things surprise people. First, classification happens once, at connection time — a session never changes groups mid-flight, so your application must connect with an identity the classifier can recognize. Second, Resource Governor is an Enterprise (and Developer) edition feature on-premises; on Standard edition the objects exist but do not enforce. Check before you promise anyone a fix.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">2. Build the reporting pool</h2>
+
+<p class="text-gray-300 leading-relaxed">Start with one pool for reporting and leave everything else in the default pool. Keep the first version simple — you can tune the numbers once you see real usage:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>USE master;
+GO
+-- Reporting gets at most 30% of CPU under contention,
+-- and can never burst past 50% even when the box is idle.
+CREATE RESOURCE POOL ReportingPool
+WITH (
+    MIN_CPU_PERCENT = 0,
+    MAX_CPU_PERCENT = 30,
+    CAP_CPU_PERCENT = 50,
+    MIN_MEMORY_PERCENT = 0,
+    MAX_MEMORY_PERCENT = 30
+);
+
+CREATE WORKLOAD GROUP ReportingGroup
+WITH (
+    IMPORTANCE = LOW,
+    REQUEST_MAX_MEMORY_GRANT_PERCENT = 10,
+    REQUEST_MAX_GRANT_TIME_SEC = 60,
+    REQUEST_MEMORY_GRANT_TIMEOUT_SEC = 120,
+    GROUP_MAX_REQUESTS = 8,
+    MAX_DOP = 4
+) USING ReportingPool;
+GO</code></pre>
+
+<p class="text-gray-300 leading-relaxed">The distinction that matters most: <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">MAX_CPU_PERCENT</code> is a ceiling <em>under contention</em> — if OLTP is idle, reporting may use more. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">CAP_CPU_PERCENT</code> is the hard ceiling, enforced even on an idle box. If your complaint is "the report eats the whole server at 2 AM and starves the batch window," you want a cap. If your complaint is only about business hours, <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">MAX_CPU_PERCENT</code> alone lets the report finish faster at night. Choose deliberately; most shops I see actually want both.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">3. Write a classifier that cannot be gamed by accident</h2>
+
+<p class="text-gray-300 leading-relaxed">The classifier is a scalar function in <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">master</code> that returns a workload group name. Route on the login and application name together — application name alone is set by the client and anyone can spoof it, and login alone breaks when one service account runs both the app and the reports:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>CREATE FUNCTION dbo.fn_Classifier()
+RETURNS sysname
+WITH SCHEMABINDING
+AS
+BEGIN
+    DECLARE @group sysname;
+
+    IF SUSER_SNAME() IN (N'reporting_svc', N'bi_etl')
+       OR APP_NAME() LIKE N'%Power BI%'
+       OR APP_NAME() LIKE N'%Report Server%'
+        SET @group = N'ReportingGroup';
+    ELSE
+        SET @group = N'default';
+
+    RETURN @group;
+END;
+GO
+
+ALTER RESOURCE GOVERNOR
+    WITH (CLASSIFIER_FUNCTION = dbo.fn_Classifier);
+ALTER RESOURCE GOVERNOR RECONFIGURE;
+GO</code></pre>
+
+<p class="text-gray-300 leading-relaxed">That last statement is the one everyone forgets. Creating pools, groups, and the classifier changes nothing until <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">ALTER RESOURCE GOVERNOR RECONFIGURE</code> applies it — and it only affects <em>new</em> connections. Existing sessions stay where they are, so a connection pool that never recycles will happily bypass your shiny new limits. Recycle the reporting app's pool, or wait for its connections to roll over, before you declare victory.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">4. The caps that actually save OLTP</h2>
+
+<p class="text-gray-300 leading-relaxed">CPU percentage gets the attention, but in practice three workload-group settings do the saving. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">MAX_DOP = 4</code> stops one report from fanning out across all 32 schedulers and turning every OLTP query into a queue behind it. <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">REQUEST_MAX_MEMORY_GRANT_PERCENT</code> caps a single query's memory grant — note it is a percentage of the <em>pool's</em> memory, not the server's, so 10% of a 30% pool is 3% of the box; do that arithmetic before you set it, or every report will spill to tempdb and come back slower <em>and</em> angrier. And <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">GROUP_MAX_REQUESTS</code> bounds concurrency, so the ninth simultaneous report waits instead of all nine crawling and dragging OLTP down with them.</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>-- BAD: a memory cap so tight every sort and hash spills
+-- (10% pool x 5% grant = 0.5% of server memory per query)
+ALTER WORKLOAD GROUP ReportingGroup
+WITH (REQUEST_MAX_MEMORY_GRANT_PERCENT = 5);
+
+-- GOOD: sized from the pool math, spills stay rare,
+-- OLTP grants are never queued behind a report
+ALTER WORKLOAD GROUP ReportingGroup
+WITH (REQUEST_MAX_MEMORY_GRANT_PERCENT = 25);
+
+ALTER RESOURCE GOVERNOR RECONFIGURE;</code></pre>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">5. Prove it is working</h2>
+
+<p class="text-gray-300 leading-relaxed">Do not trust the configuration — watch the DMVs while a heavy report runs. This shows live CPU and memory use per pool, plus how many requests are queued waiting for a memory grant:</p>
+
+<pre class="bg-gray-900 border border-gray-800 rounded-xl p-5 text-xs text-gray-300 overflow-x-auto my-5"><code>SELECT
+    p.name,
+    p.max_cpu_percent,
+    p.cap_cpu_percent,
+    p.statistics_cpu_percent,
+    p.max_memory_percent,
+    p.used_memory_kb / 1024 AS used_memory_mb
+FROM sys.dm_resource_governor_resource_pools AS p;
+
+-- Which sessions landed in which group?
+SELECT s.session_id, s.login_name, s.program_name,
+       wg.name AS workload_group
+FROM sys.dm_exec_sessions AS s
+JOIN sys.dm_resource_governor_workload_groups AS wg
+  ON wg.group_id = s.group_id
+WHERE s.is_user_process = 1;</code></pre>
+
+<p class="text-gray-300 leading-relaxed">The second query is your classifier audit. Run it after every application deploy: if the reporting tool suddenly shows up in the <code class="bg-gray-800 px-1.5 py-0.5 rounded text-blue-300 text-xs">default</code> group because someone changed its connection string or service account, your limits are decorative until you fix the classifier. I also snapshot pool statistics into a small history table every five minutes — when the business asks "why was the report slow on Tuesday," the answer is in the data instead of in an argument.</p>
+
+<h2 class="text-xl font-bold text-white mt-10 mb-4">6. Where Resource Governor stops helping</h2>
+
+<p class="text-gray-300 leading-relaxed">Be honest about the boundary. Resource Governor throttles CPU, memory grants, parallelism, and concurrency — it does not throttle I/O. A report scanning a cold 2 TB table will still flood the buffer pool and evict the pages OLTP needs, and no pool setting prevents that. If buffer-pool churn is your real problem, the answer is a readable secondary replica for reporting, not tighter caps. The same goes for locking: a reporting query holding shared locks against hot tables blocks writers regardless of its pool, which is why reporting connections should also run with snapshot isolation.</p>
+
+<p class="text-gray-300 leading-relaxed">Used inside its limits, though, this is one of the highest-leverage hours a DBA can spend. One pool, one group, one classifier — and the 10 AM page becomes a report that simply runs a bit slower while checkout never notices.</p>
+
+<p class="text-gray-300 leading-relaxed">The takeaway: you cannot schedule your way out of shared hardware with kill commands. Give reporting a bounded slice of the server, verify the classifier with the DMVs, and reserve the readable-replica conversation for the I/O problems Resource Governor was never built to solve.</p>
+
+<p class="text-gray-300 leading-relaxed">Go deeper: The DBA Handbook — the chapters on workload management and performance troubleshooting.</p>
+    </div>
+    <div class="mt-14 bg-blue-950/40 border border-blue-800/40 rounded-2xl p-6 flex flex-col md:flex-row items-center gap-5">
+      <div class="flex-1">
+        <p class="font-semibold text-white mb-1">QueryLab — Self-Hosted SQL Performance Workbench</p>
+        <p class="text-xs text-gray-400">Execution plan visualizer · Index advisor · Slow query dashboard · SQL Server</p>
+      </div>
+      <a href="https://rajeshguntupalli59.github.io/querylab/"
+         class="shrink-0 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-sm transition">
+        Download Free
+      </a>
+    </div>
+    <div class="mt-8"><a href="index.html" class="text-xs text-gray-500 hover:text-gray-300 transition">← Back to all articles</a></div>
+  </article>
+  <footer class="border-t border-gray-800/50 px-6 py-8">
+    <div class="max-w-5xl mx-auto text-xs text-gray-600 text-center">© 2026 Rajesh Guntupalli</div>
+  </footer>
+</body>
+</html>
